@@ -1,0 +1,53 @@
+# bash completion for `connect`
+#
+#   connect <alias> [ssh-args...]
+#   connect --add <alias> <user@host[:port]> [port]
+#   connect --remove <alias>
+#   connect --list | --edit | --version | --help
+#
+# Does not require the bash-completion package.
+
+# Print alias names (one per line) from the alias file.
+_connect_aliases() {
+    local file="${SERVER_ALIAS_FILE:-$HOME/.config/server-alias}"
+    [[ -r "$file" ]] || return 0
+    awk '
+        /^[[:space:]]*(#|$)/ { next }
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[=[:space:]].*$/, "", line)
+            print line
+        }
+    ' "$file"
+}
+
+_connect() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    local first="${COMP_WORDS[1]:-}"
+    local IFS=$'\n'
+    COMPREPLY=()
+
+    if (( COMP_CWORD == 1 )); then
+        if [[ "$cur" == -* ]]; then
+            # shellcheck disable=SC2207
+            COMPREPLY=( $(compgen -W $'--add\n--remove\n--list\n--edit\n--version\n--help' -- "$cur") )
+        else
+            # shellcheck disable=SC2207
+            COMPREPLY=( $(compgen -W "$(_connect_aliases)" -- "$cur") )
+        fi
+        return 0
+    fi
+
+    case "$first" in
+        -r|--remove)
+            if (( COMP_CWORD == 2 )); then
+                # shellcheck disable=SC2207
+                COMPREPLY=( $(compgen -W "$(_connect_aliases)" -- "$cur") )
+            fi
+            ;;
+    esac
+    return 0
+}
+
+complete -F _connect connect

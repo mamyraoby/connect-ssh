@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+#
+# connect - SSH into a server using a stored alias.
+#
+# Usage:
+#   connect <alias> [extra ssh args / remote command]
+#   connect --add <alias> <user@host[:port]> [port]
+#   connect --remove <alias>
+#   connect --list
+#   connect --edit
+#   connect --version
+#   connect --help
+#
+# Alias file: ~/.config/server-alias
+# Format (one per line, '#' for comments):
+#   web1=admin@192.168.1.10
+#   db1=root@10.0.0.5:2222
+#   v6=admin@[2001:db8::1]:2200
+#   legacy=10.0.0.9            (no user/port -> ssh defaults)
+
+set -euo pipefail
+
+VERSION="1.1.0"
+ALIAS_FILE="${SERVER_ALIAS_FILE:-$HOME/.config/server-alias}"
+
+usage() {
+    local me
+    me="$(basename "$0")"
+    cat <<EOF
+$me - SSH into a server using a stored alias
+
+USAGE
+  $me <alias> [ssh-args...]
+  $me --add <alias> <user@host[:port]> [port]
+  $me --remove <alias>
+  $me --list
+  $me --edit
+  $me --version
+  $me --help
+
+OPTIONS
+  -a, --add       Add a new alias
+  -r, --remove    Remove an alias
+  -l, --list      List all stored aliases
+  -e, --edit      Open the alias file in \$EDITOR
+  -v, --version   Show version
+  -h, --help      Show this help message
+
+EXAMPLES
+  $me web1                         # ssh to the server stored as web1
+  $me web1 uptime                  # run a remote command
+  $me --add web1 admin@192.168.1.10
+  $me --add db1 root@10.0.0.5:2222 # with a custom port
+  $me --add db1 root@10.0.0.5 2222 # same, port as separate argument
+
+ALIAS FILE
+  Location: $ALIAS_FILE (override with SERVER_ALIAS_FILE)
+  Format:   one entry per line: alias=user@host[:port]
+            - user is optional (ssh default is used if omitted)
+            - port is optional (ssh default / ~/.ssh/config is used if omitted)
+            - IPv6: user@[2001:db8::1]:2200
+            Lines starting with '#' are comments.
+EOF
+}
+
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
+
+# Look up an alias; prints its value (e.g. user@host:port), or returns 1.
+resolve_alias() {
+    local name="$1"
+    [[ -f "$ALIAS_FILE" ]] || return 1
+
+    awk -v target="$name" '
+        /^[[:space:]]*(#|$)/ { next }
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            if (match(line, /[=[:space:]]+/)) {
+                key = substr(line, 1, RSTART - 1)
+                val = substr(line, RSTART + RLENGTH)
+                gsub(/[[:space:]]+$/, "", val)
+                if (key == target) { print val; found = 1; exit }
+            }
+        }
+        END { exit !found }
+    ' "$ALIAS_FILE"
+}
+
+# Parse "[user@]host[:port]" into SSH_USER, SSH_HOST, SSH_PORT (globals).
+parse_entry() {
+    local entry="$1" rest
+    SSH_USER="" SSH_HOST="" SSH_PORT=""
+
+    if [[ "$entry" == *@* ]]; then
+        SSH_USER="${entry%%@*}"
+        rest="${entry#*@}"
+    else
+        rest="$entry"
+    fi
+
+    if [[ "$rest" =~ ^\[([^]]+)\](:([0-9]+))?$ ]]; then          # [ipv6]:port
+        SSH_HOST="${BASH_REMATCH[1]}"
+        SSH_PORT="${BASH_REMATCH[3]:-}"
+    elif [[ "$rest" =~ ^([^:@[:space:]]+)(:([0-9]+))?$ ]]; then  # host:port
+        SSH_HOST="${BASH_REMATCH[1]}"
+        SSH_PORT="${BASH_REMATCH[3]:-}"
+    else
+        return 1
+    fi
+
+    if [[ -n "$SSH_PORT" ]]; then
+        (( SSH_PORT >= 1 && SSH_PORT <= 65535 )) || return 1
+    fi
+    if [[ "$entry" == *@* && -z "$SSH_USER" ]]; then
+        return 1
+    fi
+    return 0
+}
+
+list_aliases() {
+    if [[ ! -s "$ALIAS_FILE" ]]; then
+        echo "No aliases defined in $ALIAS_FILE"
+        return 0
+    fi
+    grep -Ev '^[[:space:]]*(#|$)' "$ALIAS_FILE" | sed -E 's/^[[:space:]]+//; s/[=[:space:]]+/  ->  /'
+}
+
+add_alias() {
+    local name="${1:-}" spec="${2:-}" port="${3:-}"
+    [[ -n "$name" && -n "$spec" ]] \
+        || die "Usage: $(basename "$0") --add <alias> <user@host[:port]> [port]"
+    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] \
+        || die "Alias may only contain letters, digits, '.', '_' and '-'."
+
+    [[ -n "$port" ]] && spec="$spec:$port"
+    parse_entry "$spec" \
+        || die "Invalid server spec '$spec'. Expected user@host[:port] (port 1-65535)."
+
+    mkdir -p "$(dirname "$ALIAS_FILE")"
+    touch "$ALIAS_FILE"
+
+    if resolve_alias "$name" >/dev/null; then
+        die "Alias '$name' already exists. Use --remove first, or --edit."
+    fi
+
+    echo "$name=$spec" >> "$ALIAS_FILE"
+    echo "Added: $name -> $spec"
+}
+
+remove_alias() {
+    local name="${1:-}" tmp
+    [[ -n "$name" ]] || die "Usage: $(basename "$0") --remove <alias>"
+    resolve_alias "$name" >/dev/null || die "Alias '$name' not found."
+
+    tmp="$(mktemp)"
+    awk -v target="$name" '
+        /^[[:space:]]*(#|$)/ { print; next }
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            key = line
+            sub(/[=[:space:]].*$/, "", key)
+            if (key != target) print
+        }
+    ' "$ALIAS_FILE" > "$tmp"
+    cat "$tmp" > "$ALIAS_FILE"
+    rm -f "$tmp"
+    echo "Removed: $name"
+}
+
+edit_aliases() {
+    mkdir -p "$(dirname "$ALIAS_FILE")"
+    touch "$ALIAS_FILE"
+    exec "${EDITOR:-${VISUAL:-vi}}" "$ALIAS_FILE"
+}
+
+# ---- Main ----------------------------------------------------------------
+
+case "${1:-}" in
+    -h|--help|"") usage; exit 0 ;;
+    -v|--version) echo "$(basename "$0") $VERSION"; exit 0 ;;
+    -l|--list)    list_aliases; exit 0 ;;
+    -a|--add)     shift; add_alias "$@"; exit 0 ;;
+    -r|--remove)  shift; remove_alias "$@"; exit 0 ;;
+    -e|--edit)    edit_aliases ;;
+esac
+
+ALIAS_NAME="$1"
+shift
+
+ENTRY="$(resolve_alias "$ALIAS_NAME")" \
+    || die "Unknown alias '$ALIAS_NAME'. Run '$(basename "$0") --list' to see stored aliases."
+
+parse_entry "$ENTRY" \
+    || die "Invalid entry for '$ALIAS_NAME' in $ALIAS_FILE: '$ENTRY'"
+
+TARGET="$SSH_HOST"
+[[ -n "$SSH_USER" ]] && TARGET="${SSH_USER}@${SSH_HOST}"
+
+SSH_ARGS=()
+[[ -n "$SSH_PORT" ]] && SSH_ARGS+=(-p "$SSH_PORT")
+
+echo "Connecting to ${TARGET}${SSH_PORT:+ on port $SSH_PORT}..."
+exec ssh ${SSH_ARGS[@]+"${SSH_ARGS[@]}"} "$TARGET" "$@"

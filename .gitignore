@@ -1,0 +1,13 @@
+# Local alias files (may contain private hostnames)
+server-alias
+*.aliases
+
+# Editor / OS files
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
+
+# Packaging staging
+/pkgroot/

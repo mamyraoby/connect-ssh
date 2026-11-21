@@ -1,0 +1,74 @@
+#compdef connect
+#
+# Zsh completion for `connect`
+#
+#   connect <alias> [ssh-args...]
+#   connect --add <alias> <user@host[:port]> [port]
+#   connect --remove <alias>
+#   connect --list | --edit | --version | --help
+
+# Complete aliases from the alias file, showing user@host:port as description.
+_connect_aliases() {
+    setopt localoptions extendedglob
+
+    local file=${SERVER_ALIAS_FILE:-$HOME/.config/server-alias}
+    [[ -r $file ]] || return 1
+
+    local -a entries
+    local line key val
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line##[[:space:]]#}            # trim leading whitespace
+        [[ -z $line || $line == \#* ]] && continue
+        key=${line%%[=[:space:]]*}
+        val=${line#$key}
+        val=${val##[=[:space:]]#}
+        val=${val%%[[:space:]]#}
+        [[ -n $key && -n $val ]] && entries+=("${key}:${val}")
+    done < "$file"
+
+    (( ${#entries} )) || return 1
+    _describe -t aliases 'server alias' entries
+}
+
+_connect() {
+    local -a opts
+    opts=(
+        '--add:add a new server alias'
+        '--remove:remove an alias'
+        '--list:list stored aliases'
+        '--edit:edit the alias file'
+        '--version:show version'
+        '--help:show help'
+    )
+
+    # First argument: an alias, or an option when the word starts with "-"
+    if (( CURRENT == 2 )); then
+        if [[ $PREFIX == -* ]]; then
+            _describe -t options 'option' opts
+        else
+            _connect_aliases
+        fi
+        return
+    fi
+
+    # Later arguments depend on the first one
+    case $words[2] in
+        -a|--add)
+            case $CURRENT in
+                3) _message 'new alias name' ;;
+                4) _message 'user@host[:port]' ;;
+                5) _message 'port (optional)' ;;
+            esac
+            ;;
+        -r|--remove)
+            (( CURRENT == 3 )) && _connect_aliases
+            ;;
+        -l|--list|-e|--edit|-v|--version|-h|--help)
+            ;;
+        *)
+            # connect <alias> ...: hand the rest to ssh's completion if present
+            ;;
+    esac
+}
+
+_connect "$@"
