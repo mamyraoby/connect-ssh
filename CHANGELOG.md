@@ -4,6 +4,26 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 this project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- SSH port forwarding: `-L`/`--local`, `-R`/`--remote` and `-D`/`--dynamic`
+  options before the alias (`connect -L 8080:localhost:80 web1`). Specs are
+  validated before `ssh` is started.
+- `-N`/`--no-shell` for tunnel-only connections (adds `ServerAliveInterval`).
+- Forwards can be stored on an alias and are applied on every connect:
+  `--add-forward`, `--remove-forward`, and forward options on `--add`.
+- Stored forwards live on the alias line:
+  `db1=root@10.0.0.5:2222 -L 5432:localhost:5432`. Existing alias files keep
+  working unchanged.
+- `ExitOnForwardFailure=yes` is set whenever forwards are used, so a busy port
+  fails loudly instead of silently connecting without the tunnel.
+- Zsh and bash completion for the new options.
+
+### Fixed
+- `completions/bash/connect` now has a `shellcheck shell=bash` directive so
+  `make lint` passes.
+
 ## [1.1.0] - 2026-11-21
 
 ### Added

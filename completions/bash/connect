@@ -1,8 +1,11 @@
+# shellcheck shell=bash
 # bash completion for `connect`
 #
-#   connect <alias> [ssh-args...]
-#   connect --add <alias> <user@host[:port]> [port]
+#   connect [-L|-R|-D spec] [-N] <alias> [ssh-args...]
+#   connect --add <alias> <user@host[:port]> [port] [-L|-R|-D spec ...]
 #   connect --remove <alias>
+#   connect --add-forward <alias> <-L|-R|-D> <spec> [...]
+#   connect --remove-forward <alias> [<-L|-R|-D> <spec> ...]
 #   connect --list | --edit | --version | --help
 #
 # Does not require the bash-completion package.
@@ -31,7 +34,7 @@ _connect() {
     if (( COMP_CWORD == 1 )); then
         if [[ "$cur" == -* ]]; then
             # shellcheck disable=SC2207
-            COMPREPLY=( $(compgen -W $'--add\n--remove\n--list\n--edit\n--version\n--help' -- "$cur") )
+            COMPREPLY=( $(compgen -W $'--add\n--remove\n--add-forward\n--remove-forward\n--local\n--remote\n--dynamic\n--no-shell\n--list\n--edit\n--version\n--help' -- "$cur") )
         else
             # shellcheck disable=SC2207
             COMPREPLY=( $(compgen -W "$(_connect_aliases)" -- "$cur") )
@@ -39,9 +42,32 @@ _connect() {
         return 0
     fi
 
+    local fwdflags=$'--local\n--remote\n--dynamic'
     case "$first" in
         -r|--remove)
             if (( COMP_CWORD == 2 )); then
+                # shellcheck disable=SC2207
+                COMPREPLY=( $(compgen -W "$(_connect_aliases)" -- "$cur") )
+            fi
+            ;;
+        -a|--add)
+            if (( COMP_CWORD >= 4 )) && [[ "$cur" == -* ]]; then
+                # shellcheck disable=SC2207
+                COMPREPLY=( $(compgen -W "$fwdflags" -- "$cur") )
+            fi
+            ;;
+        --add-forward|--remove-forward)
+            if (( COMP_CWORD == 2 )); then
+                # shellcheck disable=SC2207
+                COMPREPLY=( $(compgen -W "$(_connect_aliases)" -- "$cur") )
+            elif [[ "$cur" == -* ]]; then
+                # shellcheck disable=SC2207
+                COMPREPLY=( $(compgen -W "$fwdflags" -- "$cur") )
+            fi
+            ;;
+        -L|--local|-R|--remote|-D|--dynamic|-N|--no-shell)
+            # Forward options before the alias: offer aliases after a spec.
+            if [[ "$cur" != -* ]] && { [[ "$first" == -N || "$first" == --no-shell ]] || (( COMP_CWORD >= 3 )); }; then
                 # shellcheck disable=SC2207
                 COMPREPLY=( $(compgen -W "$(_connect_aliases)" -- "$cur") )
             fi

@@ -84,6 +84,58 @@ printf '# a comment\n\n   spaced = admin@1.2.3.4:2022\n' > "$SERVER_ALIAS_FILE"
 printf 'spaced2 admin@5.6.7.8\n' >> "$SERVER_ALIAS_FILE"
 check "space-separated entry" "ssh admin@5.6.7.8" "$(ssh_line spaced2)"
 
+echo "port forwarding"
+printf 'web1=admin@192.168.1.10\ndb1=root@10.0.0.5:2222\n' > "$SERVER_ALIAS_FILE"
+FO="-o ExitOnForwardFailure=yes"
+check "-L before alias" "ssh $FO -L 8080:localhost:80 admin@192.168.1.10" "$(ssh_line -L 8080:localhost:80 web1)"
+check "attached -L8080:..." "ssh $FO -L 8080:localhost:80 admin@192.168.1.10" "$(ssh_line -L8080:localhost:80 web1)"
+check "long --local" "ssh $FO -L 8080:localhost:80 admin@192.168.1.10" "$(ssh_line --local 8080:localhost:80 web1)"
+check "-R with bind address" "ssh $FO -R 0.0.0.0:9000:localhost:3000 admin@192.168.1.10" "$(ssh_line -R 0.0.0.0:9000:localhost:3000 web1)"
+check "-D socks proxy" "ssh $FO -D 1080 admin@192.168.1.10" "$(ssh_line -D 1080 web1)"
+check "ipv6 bracket in -L" "ssh $FO -L [::1]:8080:localhost:80 admin@192.168.1.10" "$(ssh_line -L '[::1]:8080:localhost:80' web1)"
+check "multiple forwards + port" "ssh $FO -p 2222 -L 1:a:2 -D 1080 root@10.0.0.5" "$(ssh_line -L 1:a:2 -D 1080 db1)"
+check "-N tunnel only" "ssh $FO -N -o ServerAliveInterval=30 -D 1080 admin@192.168.1.10" "$(ssh_line -N -D 1080 web1)"
+check "forward + remote command" "ssh $FO -L 8080:localhost:80 admin@192.168.1.10 uptime" "$(ssh_line -L 8080:localhost:80 web1 uptime)"
+check_fails "-N without forwards rejected" bash "$CONNECT" -N web1
+check_fails "-N with remote command rejected" bash "$CONNECT" -N -D 1080 web1 uptime
+check_fails "bad -L spec rejected" bash "$CONNECT" -L nonsense web1
+check_fails "port out of range rejected" bash "$CONNECT" -L 99999:localhost:80 web1
+check_fails "-L without argument rejected" bash "$CONNECT" -L
+check_fails "missing alias rejected" bash "$CONNECT" -D 1080
+
+echo "stored forwards"
+run --add-forward web1 -L 8080:localhost:80 >/dev/null
+check "stored forward used" "ssh $FO -L 8080:localhost:80 admin@192.168.1.10" "$(ssh_line web1)"
+check "--list shows forward" "web1  ->  admin@192.168.1.10 -L 8080:localhost:80" "$(run --list | head -1)"
+check "stored + cli forward combine" "ssh $FO -L 8080:localhost:80 -D 1080 admin@192.168.1.10" "$(ssh_line -D 1080 web1)"
+check "-N uses stored forwards" "ssh $FO -N -o ServerAliveInterval=30 -L 8080:localhost:80 admin@192.168.1.10" "$(ssh_line -N web1)"
+run --add-forward web1 -L 8080:localhost:80 >/dev/null
+check "duplicate forward not stored twice" "1" "$(grep -c -- '-L 8080:localhost:80' "$SERVER_ALIAS_FILE")"
+run --add-forward web1 -D 1080 -R 9000:localhost:3000 >/dev/null
+check "several forwards added at once" "web1=admin@192.168.1.10 -L 8080:localhost:80 -D 1080 -R 9000:localhost:3000" "$(grep '^web1=' "$SERVER_ALIAS_FILE")"
+check "other aliases untouched" "db1=root@10.0.0.5:2222" "$(grep '^db1=' "$SERVER_ALIAS_FILE")"
+check_fails "add-forward unknown alias" bash "$CONNECT" --add-forward nope -L 1:a:2
+check_fails "add-forward invalid spec" bash "$CONNECT" --add-forward web1 -L bad
+run --remove-forward web1 -D 1080 >/dev/null
+check "remove one forward" "web1=admin@192.168.1.10 -L 8080:localhost:80 -R 9000:localhost:3000" "$(grep '^web1=' "$SERVER_ALIAS_FILE")"
+check_fails "remove forward not stored" bash "$CONNECT" --remove-forward web1 -D 1080
+run --remove-forward web1 >/dev/null
+check "remove all forwards" "web1=admin@192.168.1.10" "$(grep '^web1=' "$SERVER_ALIAS_FILE")"
+check_fails "remove-forward with none stored" bash "$CONNECT" --remove-forward web1
+check "--remove deletes alias with forwards" "0" "$(run --add-forward web1 -D 1080 >/dev/null; run --remove web1 >/dev/null; grep -c '^web1=' "$SERVER_ALIAS_FILE")"
+
+echo "add with forwards"
+rm -f "$SERVER_ALIAS_FILE"
+run --add app admin@h -L 5432:localhost:5432 >/dev/null
+run --add app2 admin@h 2022 -D 1080 >/dev/null
+check "--add with forward" "app=admin@h -L 5432:localhost:5432" "$(grep '^app=' "$SERVER_ALIAS_FILE")"
+check "--add with port and forward" "app2=admin@h:2022 -D 1080" "$(grep '^app2=' "$SERVER_ALIAS_FILE")"
+check "stored forward + port connects" "ssh $FO -p 2022 -D 1080 admin@h" "$(ssh_line app2)"
+check_fails "--add with invalid forward" bash "$CONNECT" --add bad admin@h -L nope
+check "invalid --add stored nothing" "0" "$(grep -c '^bad=' "$SERVER_ALIAS_FILE")"
+printf 'broken=admin@h -L nonsense\n' >> "$SERVER_ALIAS_FILE"
+check_fails "malformed stored forward rejected" bash "$CONNECT" broken
+
 echo "installer"
 PFX="$TMP/prefix"
 bash "$ROOT/install.sh" --prefix "$PFX" >/dev/null
@@ -114,7 +166,13 @@ printf 'alpha=u@h\nbeta=u@h\n' > "$SERVER_ALIAS_FILE"
 COMP_WORDS=(connect a); COMP_CWORD=1; _connect
 check "completes alias prefix" "alpha" "${COMPREPLY[*]}"
 COMP_WORDS=(connect --re); COMP_CWORD=1; _connect
-check "completes option" "--remove" "${COMPREPLY[*]}"
+check "completes option" "--remove --remove-forward --remote" "${COMPREPLY[*]}"
+COMP_WORDS=(connect --add-f); COMP_CWORD=1; _connect
+check "completes --add-forward" "--add-forward" "${COMPREPLY[*]}"
+COMP_WORDS=(connect --remove-forward al); COMP_CWORD=2; _connect
+check "completes alias for --remove-forward" "alpha" "${COMPREPLY[*]}"
+COMP_WORDS=(connect --add-forward alpha --lo); COMP_CWORD=3; _connect
+check "completes forward flag" "--local" "${COMPREPLY[*]}"
 
 echo
 echo "Passed: $PASS   Failed: $FAIL"

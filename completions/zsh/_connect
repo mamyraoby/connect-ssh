@@ -2,9 +2,11 @@
 #
 # Zsh completion for `connect`
 #
-#   connect <alias> [ssh-args...]
-#   connect --add <alias> <user@host[:port]> [port]
+#   connect [-L|-R|-D spec] [-N] <alias> [ssh-args...]
+#   connect --add <alias> <user@host[:port]> [port] [-L|-R|-D spec ...]
 #   connect --remove <alias>
+#   connect --add-forward <alias> <-L|-R|-D> <spec> [...]
+#   connect --remove-forward <alias> [<-L|-R|-D> <spec> ...]
 #   connect --list | --edit | --version | --help
 
 # Complete aliases from the alias file, showing user@host:port as description.
@@ -35,6 +37,12 @@ _connect() {
     opts=(
         '--add:add a new server alias'
         '--remove:remove an alias'
+        '--add-forward:store port forwards on an alias'
+        '--remove-forward:remove stored port forwards'
+        '--local:forward a local port (-L)'
+        '--remote:forward a remote port (-R)'
+        '--dynamic:SOCKS proxy (-D)'
+        '--no-shell:tunnel only, no shell (-N)'
         '--list:list stored aliases'
         '--edit:edit the alias file'
         '--version:show version'
@@ -51,17 +59,39 @@ _connect() {
         return
     fi
 
+    local -a fwdflags
+    fwdflags=('--local:forward a local port' '--remote:forward a remote port' '--dynamic:SOCKS proxy')
+
     # Later arguments depend on the first one
     case $words[2] in
         -a|--add)
             case $CURRENT in
                 3) _message 'new alias name' ;;
                 4) _message 'user@host[:port]' ;;
-                5) _message 'port (optional)' ;;
+                *) if [[ $PREFIX == -* ]]; then
+                       _describe -t options 'forward option' fwdflags
+                   elif (( CURRENT == 5 )); then
+                       _message 'port (optional)'
+                   fi ;;
             esac
             ;;
         -r|--remove)
             (( CURRENT == 3 )) && _connect_aliases
+            ;;
+        --add-forward|--remove-forward)
+            if (( CURRENT == 3 )); then
+                _connect_aliases
+            elif [[ $PREFIX == -* ]]; then
+                _describe -t options 'forward option' fwdflags
+            else
+                _message '[bind_address:]port[:host:hostport]'
+            fi
+            ;;
+        -L|--local|-R|--remote|-D|--dynamic|-N|--no-shell)
+            # Forward options before the alias: complete aliases after a spec.
+            if [[ $PREFIX != -* ]] && { [[ $words[2] == (-N|--no-shell) ]] || (( CURRENT >= 4 )); }; then
+                _connect_aliases
+            fi
             ;;
         -l|--list|-e|--edit|-v|--version|-h|--help)
             ;;

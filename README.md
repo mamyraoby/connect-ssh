@@ -28,6 +28,7 @@ Connecting to admin@192.168.1.10...
   - [Bash](#bash)
   - [zsh-autosuggestions](#zsh-autosuggestions)
 - [Usage](#usage)
+- [Port forwarding](#port-forwarding)
 - [Alias file format](#alias-file-format)
 - [Configuration](#configuration)
 - [Upgrading](#upgrading)
@@ -42,6 +43,7 @@ Connecting to admin@192.168.1.10...
 - Stores **user, host and port** together; both user and port are optional
 - IPv4, IPv6 and hostnames
 - Extra arguments pass straight through to `ssh` (`connect web1 uptime`)
+- **SSH port forwarding** (`-L`, `-R`, `-D`), ad hoc or stored per alias
 - Add, remove, list and edit aliases from the command line
 - Tab completion for zsh and bash, driven by your saved aliases
 - Choose your own command name at install time (`sj`, `go`, `s`, ...)
@@ -206,7 +208,8 @@ What you get:
 | You type | Tab completes |
 |---|---|
 | `connect <TAB>` | saved aliases, with `user@host:port` shown beside each |
-| `connect --<TAB>` | `--add --remove --list --edit --version --help` |
+| `connect --<TAB>` | `--add --remove --add-forward --remove-forward --local --remote --dynamic --no-shell --list --edit --version --help` |
+| `connect --add-forward <TAB>` | saved aliases, then `--local --remote --dynamic` |
 | `connect --remove <TAB>` | saved aliases |
 
 ### Bash
@@ -243,9 +246,11 @@ you notice lag.
 ## Usage
 
 ```text
-connect <alias> [ssh-args...]
-connect --add <alias> <user@host[:port]> [port]
+connect [forward-opts] <alias> [ssh-args...]
+connect --add <alias> <user@host[:port]> [port] [forward-opts]
 connect --remove <alias>
+connect --add-forward <alias> <forward-opts>
+connect --remove-forward <alias> [forward-opts]
 connect --list
 connect --edit
 connect --version
@@ -259,28 +264,93 @@ connect --help
 | `connect --add web1 admin@192.168.1.10` | Save an alias |
 | `connect --add db1 root@10.0.0.5:2222` | Save an alias with a custom port |
 | `connect --add db1 root@10.0.0.5 2222` | Same, port as a separate argument |
+| `connect -L 8080:localhost:80 web1` | Connect with a port forward (see [Port forwarding](#port-forwarding)) |
+| `connect --add-forward db1 -L 5432:localhost:5432` | Store a forward on an alias |
 | `connect --remove db1` | Delete an alias |
 | `connect --list` | Show all aliases |
 | `connect --edit` | Open the alias file in `$EDITOR` |
 
 Alias names may contain letters, digits, `.`, `_` and `-`.
 
+## Port forwarding
+
+`connect` supports the three kinds of OpenSSH port forwarding. The option
+syntax is the same as `ssh`, and the specs are validated before `ssh` starts.
+
+| Option | Long form | Meaning |
+|---|---|---|
+| `-L [bind:]port:host:hostport` | `--local` | Open `port` on this machine and forward it to `host:hostport`, as seen from the server |
+| `-R [bind:]port:host:hostport` | `--remote` | Open `port` on the server and forward it back to `host:hostport` on this machine |
+| `-D [bind:]port` | `--dynamic` | Run a SOCKS proxy on a local `port` that sends traffic through the server |
+| `-N` | `--no-shell` | Tunnel only: do not start a shell or run a command |
+
+Options go **before** the alias and can be repeated. The attached form
+`-L8080:localhost:80` also works.
+
+```console
+$ connect -L 8080:localhost:80 web1        # http://localhost:8080 -> web1's port 80
+$ connect -L 5432:db.internal:5432 -N web1 # reach a database that only web1 can see
+$ connect -R 9000:localhost:3000 web1      # expose your local dev server on web1:9000
+$ connect -N -D 1080 web1                  # SOCKS proxy on localhost:1080
+```
+
+Notes:
+
+- Bind addresses are optional and default to loopback. IPv6 hosts need
+  brackets: `-L [::1]:8080:localhost:80`. `*` or `0.0.0.0` listen on all
+  interfaces; only do that when you mean to.
+- `-N` needs at least one forward and cannot be combined with a remote
+  command. It also sets `ServerAliveInterval=30` to keep idle tunnels open.
+  Press Ctrl+C to stop the tunnel.
+- Whenever forwards are used, `connect` passes
+  `-o ExitOnForwardFailure=yes`, so a busy local port is an error rather than a
+  session that quietly has no tunnel.
+- `-R` accepts port `0` (the server picks one). Unix-socket forwards are not
+  validated by `connect`; pass them after the alias as normal `ssh` arguments
+  (`connect web1 -L /tmp/s.sock:localhost:80`).
+
+### Storing forwards on an alias
+
+Forwards you use every time can be saved with the alias:
+
+```console
+$ connect --add db1 root@10.0.0.5:2222 -L 5432:localhost:5432
+$ connect --add-forward db1 -D 1080          # add more later
+$ connect db1                                 # shell + all stored forwards
+$ connect -N db1                              # stored forwards only, no shell
+$ connect -L 8080:localhost:80 db1            # stored + extra for this session
+$ connect --remove-forward db1 -D 1080        # remove one
+$ connect --remove-forward db1                # remove all
+```
+
+`connect --list` shows stored forwards next to each alias:
+
+```text
+db1  ->  root@10.0.0.5:2222 -L 5432:localhost:5432 -D 1080
+```
+
+Stored forwards are plain text on the alias line (see
+[Alias file format](#alias-file-format)), so `connect --edit` works too.
+
 ## Alias file format
 
 Aliases live in `~/.config/server-alias`, one per line:
 
 ```text
-# alias=user@host[:port]
+# alias=user@host[:port] [-L spec] [-R spec] [-D spec] ...
 web1=admin@192.168.1.10
 db1=root@10.0.0.5:2222
 v6=admin@[2001:db8::1]:2200
 legacy=10.0.0.9
+tunnel=admin@10.0.0.6 -L 5432:localhost:5432 -D 1080
 ```
 
 - **user** is optional. Without it, `ssh` uses its normal default.
 - **port** is optional. Without it, `connect` does not pass `-p`, so `ssh` uses
   port 22 or whatever your `~/.ssh/config` says.
 - **IPv6** addresses must be written in brackets.
+- **Forwards** are optional and follow the server, separated by spaces, in the
+  same syntax as `ssh` (`-L`, `-R`, `-D`). Files without them work as before.
 - The separator after the alias can be `=` or whitespace.
 - Lines starting with `#` and blank lines are ignored.
 
@@ -346,6 +416,19 @@ Run `connect --list` to see what is stored, or `connect --edit` to fix the file.
 **`Invalid entry for 'x' in ...`**
 The line is malformed. Use `alias=user@host[:port]`, port 1-65535, and
 brackets around IPv6 addresses.
+
+**`Invalid forward '-L ...'`**
+Check the spec: `-L`/`-R` need `[bind:]port:host:hostport`, `-D` needs
+`[bind:]port`, and ports must be 1-65535 (`-R` also allows 0).
+
+**A forward fails with `bind: Address already in use`**
+Something already listens on that local port. Pick another one, or find the
+owner with `lsof -i :PORT` (or `ss -ltnp`).
+
+**Tunnel connects but the forwarded service does not respond**
+For `-L`, `host` is resolved *from the server*, so `localhost` means the
+server itself. Check that the target service listens there, and that the
+server's `sshd_config` does not disable `AllowTcpForwarding`.
 
 **Edits to the alias file are not picked up**
 They are read on every run, so no restart is needed. Check that you are editing

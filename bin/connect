@@ -3,9 +3,11 @@
 # connect - SSH into a server using a stored alias.
 #
 # Usage:
-#   connect <alias> [extra ssh args / remote command]
-#   connect --add <alias> <user@host[:port]> [port]
+#   connect [-L spec] [-R spec] [-D spec] [-N] <alias> [extra ssh args / remote command]
+#   connect --add <alias> <user@host[:port]> [port] [-L|-R|-D spec ...]
 #   connect --remove <alias>
+#   connect --add-forward <alias> <-L|-R|-D> <spec> [...]
+#   connect --remove-forward <alias> [<-L|-R|-D> <spec> ...]
 #   connect --list
 #   connect --edit
 #   connect --version
@@ -17,6 +19,8 @@
 #   db1=root@10.0.0.5:2222
 #   v6=admin@[2001:db8::1]:2200
 #   legacy=10.0.0.9            (no user/port -> ssh defaults)
+#   db2=root@10.0.0.6 -L 5432:localhost:5432 -D 1080
+#                              (stored port forwards, same syntax as ssh)
 
 set -euo pipefail
 
@@ -30,9 +34,11 @@ usage() {
 $me - SSH into a server using a stored alias
 
 USAGE
-  $me <alias> [ssh-args...]
-  $me --add <alias> <user@host[:port]> [port]
+  $me [forward-opts] <alias> [ssh-args...]
+  $me --add <alias> <user@host[:port]> [port] [forward-opts]
   $me --remove <alias>
+  $me --add-forward <alias> <forward-opts>
+  $me --remove-forward <alias> [forward-opts]
   $me --list
   $me --edit
   $me --version
@@ -46,6 +52,16 @@ OPTIONS
   -v, --version   Show version
   -h, --help      Show this help message
 
+PORT FORWARDING
+  -L, --local  [bind:]port:host:hostport   Forward a local port to host:hostport
+                                           as seen from the server
+  -R, --remote [bind:]port:host:hostport   Forward a server port back to
+                                           host:hostport on this machine
+  -D, --dynamic [bind:]port                SOCKS proxy on a local port
+  -N, --no-shell                           Tunnel only: no remote shell/command
+  --add-forward      Store forwards on an existing alias (used on every connect)
+  --remove-forward   Remove one stored forward, or all of them if none is given
+
 EXAMPLES
   $me web1                         # ssh to the server stored as web1
   $me web1 uptime                  # run a remote command
@@ -53,12 +69,21 @@ EXAMPLES
   $me --add db1 root@10.0.0.5:2222 # with a custom port
   $me --add db1 root@10.0.0.5 2222 # same, port as separate argument
 
+  $me -L 8080:localhost:80 web1    # open web1's port 80 at localhost:8080
+  $me -N -D 1080 web1              # SOCKS proxy on localhost:1080, no shell
+  $me --add-forward db1 -L 5432:localhost:5432
+  $me db1                          # connects with the stored forward
+  $me -N db1                       # stored forwards only, no shell
+  $me --remove-forward db1         # drop all stored forwards from db1
+
 ALIAS FILE
   Location: $ALIAS_FILE (override with SERVER_ALIAS_FILE)
   Format:   one entry per line: alias=user@host[:port]
             - user is optional (ssh default is used if omitted)
             - port is optional (ssh default / ~/.ssh/config is used if omitted)
             - IPv6: user@[2001:db8::1]:2200
+            - stored forwards may follow, e.g.
+              db1=root@10.0.0.5 -L 5432:localhost:5432 -D 1080
             Lines starting with '#' are comments.
 EOF
 }
@@ -120,6 +145,168 @@ parse_entry() {
     return 0
 }
 
+# ---- Port forwarding -----------------------------------------------------
+
+# An address is a hostname/IPv4/'*', or a bracketed IPv6 literal.
+ADDR_RE='([A-Za-z0-9._*-]+|\[[0-9A-Fa-f:.]+\])'
+
+# Map a forward option name to its ssh flag letter (L, R or D).
+fwd_kind() {
+    case "$1" in
+        -L|--local)   echo L ;;
+        -R|--remote)  echo R ;;
+        -D|--dynamic) echo D ;;
+        *) return 1 ;;
+    esac
+}
+
+# validate_forward <L|R|D> <spec>; returns 1 if the spec is malformed.
+validate_forward() {
+    local kind="$1" spec="$2" lport rport min=1
+    [[ "$kind" == R ]] && min=0    # -R may use port 0 (server picks a port)
+
+    case "$kind" in
+        L|R)
+            [[ "$spec" =~ ^(${ADDR_RE}:)?([0-9]{1,5}):${ADDR_RE}:([0-9]{1,5})$ ]] || return 1
+            lport="${BASH_REMATCH[3]}"
+            rport="${BASH_REMATCH[5]}"
+            (( 10#$lport >= min && 10#$lport <= 65535 )) || return 1
+            (( 10#$rport >= 1 && 10#$rport <= 65535 )) || return 1
+            ;;
+        D)
+            [[ "$spec" =~ ^(${ADDR_RE}:)?([0-9]{1,5})$ ]] || return 1
+            lport="${BASH_REMATCH[3]}"
+            (( 10#$lport >= 1 && 10#$lport <= 65535 )) || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+fwd_syntax() {
+    case "$1" in
+        L|R) echo "[bind_address:]port:host:hostport" ;;
+        D)   echo "[bind_address:]port" ;;
+    esac
+}
+
+# parse_forward_pairs <flag> <spec> [<flag> <spec> ...]
+# Validates the pairs and stores them as "-L spec" tokens in the global
+# array FWD_PARSED. Exits with an error on any problem.
+parse_forward_pairs() {
+    local flag kind spec
+    FWD_PARSED=()
+    while (( $# > 0 )); do
+        flag="$1"
+        kind="$(fwd_kind "$flag")" \
+            || die "Unexpected argument '$flag'. Expected -L, -R or -D followed by a forward spec."
+        (( $# >= 2 )) || die "Option $flag requires an argument: $(fwd_syntax "$kind")"
+        spec="$2"
+        validate_forward "$kind" "$spec" \
+            || die "Invalid forward '$flag $spec'. Expected $(fwd_syntax "$kind") (ports 1-65535)."
+        FWD_PARSED+=("-$kind" "$spec")
+        shift 2
+    done
+}
+
+# Split an alias value into ENTRY_SERVER ("user@host:port") and the global
+# array ENTRY_FWD (stored forward tokens, validated).
+split_entry() {
+    local value="$1" rest
+    ENTRY_SERVER="${value%%[[:space:]]*}"
+    rest="${value#"$ENTRY_SERVER"}"
+    ENTRY_FWD=()
+    # Forwards are whitespace-separated tokens ('*' bind addresses must not glob).
+    read -r -a ENTRY_FWD <<< "$rest"
+    if (( ${#ENTRY_FWD[@]} > 0 )); then
+        parse_forward_pairs "${ENTRY_FWD[@]}"
+        ENTRY_FWD=("${FWD_PARSED[@]}")
+    fi
+}
+
+# Replace an alias line with "name=value" (other lines are left untouched).
+set_alias_value() {
+    local name="$1" value="$2" tmp
+    tmp="$(mktemp)"
+    awk -v target="$name" -v newval="$value" '
+        /^[[:space:]]*(#|$)/ { print; next }
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            key = line
+            sub(/[=[:space:]].*$/, "", key)
+            if (key == target && !done) { print target "=" newval; done = 1 }
+            else print
+        }
+    ' "$ALIAS_FILE" > "$tmp"
+    cat "$tmp" > "$ALIAS_FILE"
+    rm -f "$tmp"
+}
+
+add_forward() {
+    local name="${1:-}" entry i flag spec added=0
+    (( $# >= 3 )) \
+        || die "Usage: $(basename "$0") --add-forward <alias> <-L|-R|-D> <spec> [...]"
+    shift
+    entry="$(resolve_alias "$name")" || die "Alias '$name' not found."
+    split_entry "$entry" || exit 1
+    parse_forward_pairs "$@"
+
+    local value="$entry"
+    for (( i = 0; i < ${#FWD_PARSED[@]}; i += 2 )); do
+        flag="${FWD_PARSED[i]}"; spec="${FWD_PARSED[i+1]}"
+        if [[ " $value " == *" $flag $spec "* ]]; then
+            echo "Already stored on $name: $flag $spec"
+            continue
+        fi
+        value="$value $flag $spec"
+        echo "Added forward to $name: $flag $spec"
+        added=1
+    done
+    (( added )) && set_alias_value "$name" "$value"
+    return 0
+}
+
+remove_forward() {
+    local name="${1:-}" entry i flag spec value
+    [[ -n "$name" ]] \
+        || die "Usage: $(basename "$0") --remove-forward <alias> [<-L|-R|-D> <spec> ...]"
+    shift
+    entry="$(resolve_alias "$name")" || die "Alias '$name' not found."
+    split_entry "$entry"
+    (( ${#ENTRY_FWD[@]} > 0 )) || die "Alias '$name' has no stored forwards."
+
+    if (( $# == 0 )); then
+        set_alias_value "$name" "$ENTRY_SERVER"
+        echo "Removed all forwards from $name"
+        return 0
+    fi
+
+    parse_forward_pairs "$@"
+    local -a remaining=("${ENTRY_FWD[@]}")
+    local found j
+    for (( i = 0; i < ${#FWD_PARSED[@]}; i += 2 )); do
+        flag="${FWD_PARSED[i]}"; spec="${FWD_PARSED[i+1]}"
+        found=0
+        local -a next=()
+        for (( j = 0; j < ${#remaining[@]}; j += 2 )); do
+            if (( ! found )) && [[ "${remaining[j]}" == "$flag" && "${remaining[j+1]}" == "$spec" ]]; then
+                found=1
+            else
+                next+=("${remaining[j]}" "${remaining[j+1]}")
+            fi
+        done
+        (( found )) || die "Forward '$flag $spec' is not stored on '$name'."
+        remaining=()
+        (( ${#next[@]} > 0 )) && remaining=("${next[@]}")
+        echo "Removed forward from $name: $flag $spec"
+    done
+
+    value="$ENTRY_SERVER"
+    (( ${#remaining[@]} > 0 )) && value="$value ${remaining[*]}"
+    set_alias_value "$name" "$value"
+}
+
 list_aliases() {
     if [[ ! -s "$ALIAS_FILE" ]]; then
         echo "No aliases defined in $ALIAS_FILE"
@@ -129,9 +316,17 @@ list_aliases() {
 }
 
 add_alias() {
-    local name="${1:-}" spec="${2:-}" port="${3:-}"
+    local name="${1:-}" spec="${2:-}" port=""
     [[ -n "$name" && -n "$spec" ]] \
-        || die "Usage: $(basename "$0") --add <alias> <user@host[:port]> [port]"
+        || die "Usage: $(basename "$0") --add <alias> <user@host[:port]> [port] [-L|-R|-D spec ...]"
+    shift 2
+
+    # Optional bare port as the 3rd argument; anything else must be forwards.
+    if (( $# > 0 )) && [[ "$1" != -* ]]; then
+        port="$1"; shift
+    fi
+    parse_forward_pairs "$@"
+
     [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] \
         || die "Alias may only contain letters, digits, '.', '_' and '-'."
 
@@ -146,8 +341,10 @@ add_alias() {
         die "Alias '$name' already exists. Use --remove first, or --edit."
     fi
 
-    echo "$name=$spec" >> "$ALIAS_FILE"
-    echo "Added: $name -> $spec"
+    local value="$spec"
+    (( ${#FWD_PARSED[@]} > 0 )) && value="$value ${FWD_PARSED[*]}"
+    echo "$name=$value" >> "$ALIAS_FILE"
+    echo "Added: $name -> $value"
 }
 
 remove_alias() {
@@ -185,23 +382,69 @@ case "${1:-}" in
     -l|--list)    list_aliases; exit 0 ;;
     -a|--add)     shift; add_alias "$@"; exit 0 ;;
     -r|--remove)  shift; remove_alias "$@"; exit 0 ;;
+    --add-forward)    shift; add_forward "$@"; exit 0 ;;
+    --remove-forward) shift; remove_forward "$@"; exit 0 ;;
     -e|--edit)    edit_aliases ;;
 esac
 
+# Forward options and -N may precede the alias.
+CLI_FWD=()
+NO_SHELL=0
+while (( $# > 0 )); do
+    case "$1" in
+        -L|--local|-R|--remote|-D|--dynamic)
+            (( $# >= 2 )) || die "Option $1 requires an argument."
+            parse_forward_pairs "$1" "$2"
+            CLI_FWD+=("${FWD_PARSED[@]}")
+            shift 2 ;;
+        -L?*|-R?*|-D?*)    # attached form, e.g. -L8080:localhost:80
+            parse_forward_pairs "${1:0:2}" "${1:2}"
+            CLI_FWD+=("${FWD_PARSED[@]}")
+            shift ;;
+        -N|--no-shell)
+            NO_SHELL=1; shift ;;
+        *) break ;;
+    esac
+done
+
+(( $# > 0 )) || die "Missing alias. Run '$(basename "$0") --help' for usage."
 ALIAS_NAME="$1"
 shift
 
 ENTRY="$(resolve_alias "$ALIAS_NAME")" \
     || die "Unknown alias '$ALIAS_NAME'. Run '$(basename "$0") --list' to see stored aliases."
 
-parse_entry "$ENTRY" \
+split_entry "$ENTRY"
+
+parse_entry "$ENTRY_SERVER" \
     || die "Invalid entry for '$ALIAS_NAME' in $ALIAS_FILE: '$ENTRY'"
 
 TARGET="$SSH_HOST"
 [[ -n "$SSH_USER" ]] && TARGET="${SSH_USER}@${SSH_HOST}"
 
+# Stored forwards first, then any given on the command line.
+ALL_FWD=()
+(( ${#ENTRY_FWD[@]} > 0 )) && ALL_FWD+=("${ENTRY_FWD[@]}")
+(( ${#CLI_FWD[@]} > 0 )) && ALL_FWD+=("${CLI_FWD[@]}")
+
 SSH_ARGS=()
+if (( ${#ALL_FWD[@]} > 0 )); then
+    # Fail loudly instead of connecting without the tunnel (e.g. port in use).
+    SSH_ARGS+=(-o ExitOnForwardFailure=yes)
+fi
+if (( NO_SHELL )); then
+    (( ${#ALL_FWD[@]} > 0 )) \
+        || die "-N needs at least one forward (-L, -R or -D), given or stored on '$ALIAS_NAME'."
+    (( $# == 0 )) || die "-N cannot be combined with a remote command."
+    SSH_ARGS+=(-N -o ServerAliveInterval=30)
+fi
 [[ -n "$SSH_PORT" ]] && SSH_ARGS+=(-p "$SSH_PORT")
+if (( ${#ALL_FWD[@]} > 0 )); then
+    SSH_ARGS+=("${ALL_FWD[@]}")
+fi
 
 echo "Connecting to ${TARGET}${SSH_PORT:+ on port $SSH_PORT}..."
+for (( i = 0; i < ${#ALL_FWD[@]}; i += 2 )); do
+    echo "  forward: ${ALL_FWD[i]} ${ALL_FWD[i+1]}"
+done
 exec ssh ${SSH_ARGS[@]+"${SSH_ARGS[@]}"} "$TARGET" "$@"
